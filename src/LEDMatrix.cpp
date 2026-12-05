@@ -1,6 +1,44 @@
 #include "LEDMatrix.h"
 #include "DebugManager.h"
 
+uint8_t WcNeoPixel::sSuppressDepth = 0;
+
+void WcNeoPixel::transmit() {
+    const uint16_t n = numBytes;
+    const uint8_t* px = getPixels();
+    if (px && n <= MAX_CACHE_BYTES) {
+        memcpy(lastShown, px, n);
+        hasLastShown = true;
+    } else {
+        hasLastShown = false;
+    }
+    lastBrightness = getBrightness();
+    lastShowMs = millis();
+    Adafruit_NeoPixel::show();
+}
+
+void WcNeoPixel::show() {
+    if (isSuppressed()) {
+        return;
+    }
+    const uint16_t n = numBytes;
+    const uint8_t* px = getPixels();
+    const bool unchanged = hasLastShown && px && n <= MAX_CACHE_BYTES &&
+                           lastBrightness == getBrightness() &&
+                           memcmp(lastShown, px, n) == 0;
+    if (unchanged && (millis() - lastShowMs) < KEEPALIVE_MS) {
+        return;
+    }
+    transmit();
+}
+
+void WcNeoPixel::forceShow() {
+    if (isSuppressed()) {
+        return;
+    }
+    transmit();
+}
+
 // Externe Variablen aus main.cpp
 extern uint32_t color;
 extern uint8_t brightness;

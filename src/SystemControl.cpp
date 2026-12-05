@@ -21,7 +21,7 @@ void shutdownLedsForRestart() {
         strip->setPixelColor(i, 0);
     }
     strip->setBrightness(0);
-    strip->show();
+    strip->forceShow();
     waitMs(20);
 }
 

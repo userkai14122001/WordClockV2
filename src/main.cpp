@@ -170,6 +170,7 @@ static uint32_t gLastEffectUpdateUs = 0;
 static uint32_t gMaxEffectUpdateUsWindow = 0;
 static uint32_t gEffectUpdateSamples = 0;
 static unsigned long gMqttWarnBurstStartMs = 0;
+static bool gMqttMinuteOverlayActive = false;
 static unsigned long gMqttWarnNextBurstAtMs = 0;
 
 static constexpr unsigned long MQTT_QUEUE_WARN_MS = 75;
@@ -360,17 +361,53 @@ static void showBlendedFrame(const uint32_t* fromFrame, const uint32_t* toFrame,
     strip->show();
 }
 
+// ---------------------------------------------------------
+// Non-blocking effect transition
+// Frueher lief der Crossfade blockierend (bis zu TRANSITION_MAX_MS = 10 s)
+// direkt im HTTP-/MQTT-Handler. Waehrenddessen war der Webserver blockiert
+// und die Website wirkte eingefroren bzw. out of sync. Jetzt wird pro
+// Loop-Frame ein Blend-Schritt gerendert, Netzwerk-I/O laeuft weiter.
+// ---------------------------------------------------------
+struct EffectTransitionState {
+    bool active = false;
+    unsigned long startMs = 0;
+    uint16_t durationMs = 0;
+    uint32_t fromFrame[LED_PIXEL_AMOUNT];
+    uint32_t toFrame[LED_PIXEL_AMOUNT];
+};
+static EffectTransitionState gTransition;
+
+static void cancelEffectTransition() {
+    gTransition.active = false;
+}
+
+// Renders one crossfade step. Returns true while the transition is running.
+static bool updateEffectTransition(unsigned long nowMs) {
+    if (!gTransition.active) {
+        return false;
+    }
+    const unsigned long elapsed = nowMs - gTransition.startMs;
+    if (elapsed >= gTransition.durationMs) {
+        gTransition.active = false;
+        // Show the exact target frame, then the live effect takes over.
+        showBlendedFrame(gTransition.fromFrame, gTransition.toFrame, 255);
+        return false;
+    }
+    float frac = (float)elapsed / (float)gTransition.durationMs;
+    float eased = frac * frac * (3.0f - 2.0f * frac);
+    showBlendedFrame(gTransition.fromFrame, gTransition.toFrame, (uint8_t)(eased * 255.0f));
+    return true;
+}
+
 void transitionToEffect(const String& newEffect) {
     if (newEffect.isEmpty() || newEffect == currentEffect) {
         return;
     }
 
     const String previousEffect = currentEffect;
-    const uint8_t targetBrightness = brightness;
-    uint32_t fromFrame[LED_PIXEL_AMOUNT];
-    uint32_t toFrame[LED_PIXEL_AMOUNT];
 
-    captureFrame(fromFrame);
+    // Start from whatever is currently in the buffer (may be mid-transition).
+    captureFrame(gTransition.fromFrame);
 
     if (previousEffect == "clock" || newEffect == "clock") {
         resetClockMorphState();
@@ -382,28 +419,21 @@ void transitionToEffect(const String& newEffect) {
         effectManager.setEffect(newEffect);
     }
 
-    // Render first target frame, then crossfade from current framebuffer.
-    renderEffectNow(newEffect);
-    captureFrame(toFrame);
+    // Render the first target frame WITHOUT showing it: previously it was
+    // flashed for one frame before the crossfade jumped back to the old image.
+    {
+        ShowSuppressGuard noShow;
+        renderEffectNow(newEffect);
+    }
+    captureFrame(gTransition.toFrame);
 
-    const uint16_t transitionDurationMs =
+    gTransition.durationMs =
         constrain(transitionMs, ControlConfig::TRANSITION_MIN_MS, ControlConfig::TRANSITION_MAX_MS);
-    const uint8_t steps = (uint8_t)constrain((int)(transitionDurationMs / 16), 8, 48);
-    const uint16_t frameDelayMs = max((uint16_t)8, (uint16_t)(transitionDurationMs / steps));
-    ledMatrix.setBrightness(targetBrightness);
-    for (uint8_t s = 1; s <= steps; s++) {
-        float frac = (float)s / (float)steps;
-        float eased = frac * frac * (3.0f - 2.0f * frac);
-        uint8_t a = (uint8_t)(eased * 255.0f);
-        showBlendedFrame(fromFrame, toFrame, a);
-        waitMs(frameDelayMs);
-    }
+    gTransition.startMs = millis();
+    gTransition.active = true;
 
-    for (int i = 0; i < LED_PIXEL_AMOUNT; i++) {
-        strip->setPixelColor(i, toFrame[i]);
-    }
-    strip->show();
-    ledMatrix.setBrightness(targetBrightness);
+    // Restore the old frame in the buffer so nothing jumps before the first blend step.
+    showBlendedFrame(gTransition.fromFrame, gTransition.toFrame, 0);
 }
 
 static void renderAfterControlChange(bool changed, bool effectChanged, bool colorAppliedNow) {
@@ -1034,11 +1064,22 @@ void loop() {
         // PRIORITY 3: EFFECT RENDERING (only on frame tick)
         // =====================================================================
         if (!powerState) {
+            cancelEffectTransition();
             clearMatrix();
-            strip->show();
+            strip->show();  // de-duplicated: only re-sent as periodic keepalive
+        } else if (updateEffectTransition(_nowMs)) {
+            // Crossfade step rendered.
         } else {
-            handleCurrentEffect();
-            if (shouldShowMqttMinuteWarning(_nowMs)) {
+            gMqttMinuteOverlayActive = shouldShowMqttMinuteWarning(_nowMs);
+            if (gMqttMinuteOverlayActive && currentEffect != "clock") {
+                // Effect frame + overlay must reach the LEDs as ONE frame,
+                // otherwise the minute LEDs flicker between both states.
+                ShowSuppressGuard noShow;
+                handleCurrentEffect();
+            } else {
+                handleCurrentEffect();
+            }
+            if (gMqttMinuteOverlayActive) {
                 applyMinutePulseOverlay(_nowMs, gMqttWarnBurstStartMs, 255, 96, 0);
             }
         }
@@ -1179,8 +1220,17 @@ void handleCurrentEffect() {
             DebugManager::println(DebugCategory::Main, String(displayHour) + ":" + String(displayMinute));
         } else if (shouldRenderSecondly && displayMinute >= 0) {
             // Re-render clock every second to prevent dropout (and render warning)
+            const bool overlayFollows = gMqttMinuteOverlayActive ||
+                                        !rtcManager.isAvailable() || rtcManager.hasBatteryWarning();
             const uint32_t effectStartUs = micros();
-            showTime(displayHour, displayMinute);
+            if (overlayFollows) {
+                // Overlay is drawn right after; showing the plain clock frame first
+                // made the minute LEDs flash once per second.
+                ShowSuppressGuard noShow;
+                showTime(displayHour, displayMinute);
+            } else {
+                showTime(displayHour, displayMinute);
+            }
             const uint32_t effectDurationUs = micros() - effectStartUs;
             gLastEffectUpdateUs = effectDurationUs;
             gEffectUpdateSamples++;

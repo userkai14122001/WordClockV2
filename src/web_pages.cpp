@@ -348,10 +348,15 @@ async function loadSetupFields() {
     } catch (_) {}
 }
 
+let homeInFlight = false;
 async function refreshHomeStatus() {
     if (document.hidden) return;
+    if (homeInFlight) return;  // keine ueberlappenden Polls (Antworten in falscher Reihenfolge)
+    homeInFlight = true;
+    const ctrl = new AbortController();
+    const abortT = setTimeout(() => ctrl.abort(), 4000);
     try {
-        const r = await fetch('/api/status-lite');
+        const r = await fetch('/api/status-lite', { signal: ctrl.signal });
         const s = await r.json();
         const rtcBadge = s.rtc_warning ? '<span class="warn">WARNUNG</span>' : '<span class="ok">OK</span>';
         const mqttBadge = s.mqtt_connected ? '<span class="ok">Verbunden</span>' : '<span class="warn">Getrennt</span>';
@@ -381,11 +386,15 @@ async function refreshHomeStatus() {
                 '<div class="detailKey">RTC OSF/Batterie</div><div class="detailVal">' + (s.rtc_battery_warning ? 'Auffällig' : 'OK') + '</div>' +
                 '<div class="detailKey">RAM Frei</div><div class="detailVal">' + memFree + ' B</div>' +
                 '<div class="detailKey">RAM Nutzung</div><div class="detailVal">' + memUsedPct + '%</div>';
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+        clearTimeout(abortT);
+        homeInFlight = false;
+    }
 }
 
 initTheme();
-setInterval(refreshHomeStatus, 500);
+setInterval(refreshHomeStatus, 1000);
 refreshHomeStatus();
 </script>
 </body>
@@ -1343,10 +1352,15 @@ async function saveLayout() {
 // ---------------------------------------------------------
 // Status Refresh
 // ---------------------------------------------------------
+let setupInFlight = false;
 async function refreshSetupStatus() {
     if (document.hidden) return;
+    if (setupInFlight) return;  // keine ueberlappenden Polls (Antworten in falscher Reihenfolge)
+    setupInFlight = true;
+    const ctrl = new AbortController();
+    const abortT = setTimeout(() => ctrl.abort(), 4000);
     try {
-        const r = await fetch('/api/status-lite');
+        const r = await fetch('/api/status-lite', { signal: ctrl.signal });
         const s = await r.json();
 
         const rtcBadge = s.rtc_warning ? '<span class="warn">WARNUNG</span>' : '<span class="ok">OK</span>';
@@ -1377,7 +1391,11 @@ async function refreshSetupStatus() {
             '<div class="detailKey">RTC Temperatur</div><div class="detailVal">' + rtcTempText + '</div>' +
             '<div class="detailKey">RAM Frei</div><div class="detailVal">' + memFree + ' B</div>' +
             '<div class="detailKey">RAM Nutzung</div><div class="detailVal">' + memUsedPct + '%</div>';
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+        clearTimeout(abortT);
+        setupInFlight = false;
+    }
 }
 
 // ---------------------------------------------------------
@@ -1388,7 +1406,7 @@ loadSetupFields();
 loadZeitschaltung();
 loadSSIDs();
 scheduleScan();
-setInterval(refreshSetupStatus, 500);
+setInterval(refreshSetupStatus, 1000);
 refreshSetupStatus();
 </script>
 
@@ -2082,9 +2100,29 @@ let isDirty = false;
 let refreshTimer = null;
 let refreshInFlight = false;
 let applyDebounceTimer = null;
+// Sync-Schutz: jede Benutzeraenderung erhoeht editSeq. Ein Status-Poll, der
+// vor dem letzten erfolgreichen Apply gestartet wurde, darf die Regler nicht
+// mehr auf alte Werte zuruecksetzen.
+let editSeq = 0;
+let applyInFlight = false;
+let applyQueued = false;
+let applyGeneration = 0;
 
-const LIVE_POLL_INTERVAL_MS = 22; // ~45 Hz
-const LIVE_POLL_ERROR_MS = 120;
+// Frueher 22 ms (~45 Hz): der synchrone ESP32-Webserver war damit dauerhaft
+// ausgelastet, Steuerbefehle stauten sich und die WLAN-Last stoerte das LED-Timing.
+const LIVE_POLL_INTERVAL_MS = 250;
+const LIVE_POLL_ERROR_MS = 1000;
+const FETCH_TIMEOUT_MS = 4000;
+
+async function fetchWithTimeout(url, options) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+    try {
+        return await fetch(url, Object.assign({}, options || {}, { signal: ctrl.signal }));
+    } finally {
+        clearTimeout(t);
+    }
+}
 
 function setTheme(theme) {
     document.documentElement.setAttribute('data-theme', theme);
@@ -2107,7 +2145,7 @@ function initTheme() {
     });
 }
 
-function markDirty() { isDirty = true; }
+function markDirty() { isDirty = true; editSeq++; }
 
 function queueAutoApply(delayMs) {
     markDirty();
@@ -2371,9 +2409,17 @@ async function refreshStatus() {
     if (document.hidden) return;
     if (refreshInFlight) return;
     refreshInFlight = true;
+    const genAtStart = applyGeneration;
     try {
-        const r = await fetch('/api/live-status');
+        const r = await fetchWithTimeout('/api/live-status');
         const s = await r.json();
+        // Antwort ist veraltet, wenn waehrend der Anfrage ein Apply lief/fertig wurde.
+        if (genAtStart !== applyGeneration || applyInFlight) {
+            if (Array.isArray(s.matrix)) {
+                renderMatrix(s.matrix, !!s.mqtt_connected, (!s.rtc_available) || !!s.rtc_battery_warning);
+            }
+            return;
+        }
         applyStatus(s, false);
         // Cache the latest studio frame so the page repaints immediately on reopen.
         try {
@@ -2392,6 +2438,14 @@ async function refreshStatus() {
 
 async function applyLive() {
     const msg = document.getElementById('applyMsg');
+    // Nur ein Apply gleichzeitig: sonst ueberholen sich Requests und der
+    // zuerst fertige setzt isDirty zurueck, obwohl neuere Werte unterwegs sind.
+    if (applyInFlight) {
+        applyQueued = true;
+        return;
+    }
+    applyInFlight = true;
+    const seqAtSend = editSeq;
     msg.textContent = 'Sende...';
 
     const p = new URLSearchParams();
@@ -2403,25 +2457,51 @@ async function applyLive() {
     p.set('intensity', document.getElementById('intensity').value);
     p.set('density', document.getElementById('density').value);
     p.set('transition_ms', document.getElementById('transitionMs').value);
-    const r = await fetch('/api/preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: p
-    });
-    msg.textContent = r.ok ? 'Auto-Apply aktiv' : 'Fehler beim Anwenden';
-    setTimeout(() => { msg.textContent = ''; }, 1500);
-    isDirty = false;
+    let ok = false;
+    try {
+        const r = await fetchWithTimeout('/api/preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: p
+        });
+        ok = r.ok;
+        if (ok) {
+            msg.textContent = 'Auto-Apply aktiv';
+        } else {
+            let detail = '';
+            try { const e = await r.json(); detail = e.message || e.error || ''; } catch (_) {}
+            msg.textContent = 'Fehler beim Anwenden (' + r.status + ')' + (detail ? ': ' + detail : '');
+        }
+    } catch (e) {
+        msg.textContent = 'Keine Antwort von der Uhr – bitte erneut versuchen';
+    } finally {
+        applyGeneration++;
+        applyInFlight = false;
+    }
+    setTimeout(() => { msg.textContent = ''; }, ok ? 1500 : 6000);
+    // Nur als "sauber" markieren, wenn seit dem Senden nichts mehr geaendert wurde.
+    if (editSeq === seqAtSend) {
+        isDirty = false;
+    }
+    if (applyQueued) {
+        applyQueued = false;
+        applyLive();
+        return;
+    }
     refreshStatus();
 }
 
 async function quick(action) {
     const p = new URLSearchParams();
     p.set('action', action);
-    await fetch('/api/quicktest', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: p
-    });
+    try {
+        await fetchWithTimeout('/api/quicktest', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: p
+        });
+    } catch (_) {}
+    applyGeneration++;
     refreshStatus();
 }
 

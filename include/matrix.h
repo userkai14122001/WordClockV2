@@ -6,7 +6,7 @@
 
 // Global LED Matrix instance
 extern LEDMatrix ledMatrix;
-extern Adafruit_NeoPixel* strip;
+extern WcNeoPixel* strip;
 
 // Backward compatible wrapper functions
 uint16_t XY(int x, int y);

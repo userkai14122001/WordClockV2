@@ -3,7 +3,7 @@
 
 // Externe Variablen aus main.cpp
 extern uint32_t color;
-Adafruit_NeoPixel* strip = nullptr;
+WcNeoPixel* strip = nullptr;
 
 // ---------------------------------------------------------
 // Backward-compatible wrapper functions using LEDMatrix

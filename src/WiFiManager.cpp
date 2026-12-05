@@ -226,7 +226,7 @@ extern uint16_t transitionMs;
 extern StateManager& stateManager;
 extern EffectManager& effectManager;
 extern MQTTManager mqttManager;
-extern Adafruit_NeoPixel* strip;
+extern WcNeoPixel* strip;
 extern RTCManager rtcManager;
 extern void handleCurrentEffect();
 extern void transitionToEffect(const String& newEffect);
