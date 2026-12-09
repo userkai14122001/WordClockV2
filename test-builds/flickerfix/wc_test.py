@@ -59,7 +59,7 @@ print("== 2. /api/preview -> Status pruefen")
 for params, key, want in [
     ({"brightness": "77"}, "brightness", 77),
     ({"color": "#00FF40"}, "color", "#00FF40"),
-    ({"effect": "rainbow", "transition_ms": "300"}, "effect", "rainbow"),
+    ({"effect": "colorloop", "transition_ms": "300"}, "effect", "colorloop"),
     ({"effect": "clock", "transition_ms": "300"}, "effect", "clock"),
 ]:
     ms, code, body = post("/api/preview", **params)
@@ -80,8 +80,8 @@ def poller():
             errs[0] += 1
         time.sleep(0.25)
 th = threading.Thread(target=poller); th.start()
-ms, code, _ = post("/api/preview", effect="rainbow", transition_ms="5000")
-check("POST effect=rainbow transition_ms=5000", code == 200 and ms < 1000, f"HTTP {code}, {ms:.0f} ms")
+ms, code, _ = post("/api/preview", effect="colorloop", transition_ms="5000")
+check("POST effect=colorloop transition_ms=5000", code == 200 and ms < 1000, f"HTTP {code}, {ms:.0f} ms")
 time.sleep(6.5)
 stop.set(); th.join()
 lat.sort()
@@ -91,7 +91,7 @@ if lat:
 else:
     check("live-status waehrend Transition", False, "keine Antworten")
 _, s = get("/api/status-lite")
-check("Effekt nach Transition = rainbow", s.get("effect") == "rainbow", f"effect={s.get('effect')}")
+check("Effekt nach Transition = colorloop", s.get("effect") == "colorloop", f"effect={s.get('effect')}")
 
 print("== 4. Zuruecksetzen auf Ausgangszustand")
 ms, code, body = post("/api/preview", transition_ms="300", **orig)
