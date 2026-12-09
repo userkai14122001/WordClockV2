@@ -1,0 +1,42 @@
+name: Firmware Build Check
+
+# Compiles the firmware for branches and pull requests WITHOUT publishing anything.
+# Releases (and the OTA manifest update for all clocks) only happen via v* tags
+# in release.yml.
+
+on:
+  push:
+    branches:
+      - 'claude/**'
+      - 'dev'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build firmware
+        run: platformio run -e seeed_xiao_esp32c3_usb
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ github.sha }}
+          path: .pio/build/seeed_xiao_esp32c3_usb/firmware.bin
+          retention-days: 14
